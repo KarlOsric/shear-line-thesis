@@ -1,0 +1,202 @@
+import xarray as xr
+import numpy as np
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import matplotlib.patches as patches
+from scipy.ndimage import gaussian_filter
+
+# === Load data ===
+ds = xr.open_dataset("data/sl2/era5_pl_202401.nc")
+time_sel = "2024-01-19T00"
+
+# Select 925 hPa level
+ds925 = ds.sel(valid_time=time_sel, pressure_level=925)
+u = ds925["u"]
+v = ds925["v"]
+t = ds925["t"] - 273.15  # K -> °C
+q = ds925["q"]  # specific humidity
+
+# === Calculate MFC properly ===
+# Get coordinates
+lats = u.latitude.values
+lons = u.longitude.values
+
+# Grid spacing in meters
+dlat = 111000 * np.abs(np.mean(np.diff(lats)))  # meters
+dlon = 111000 * np.abs(np.mean(np.diff(lons))) * np.cos(np.radians(lats))[:, np.newaxis]
+
+# Smooth wind fields first to reduce noise
+u_smooth = gaussian_filter(u.values, sigma=1.5)
+v_smooth = gaussian_filter(v.values, sigma=1.5)
+
+# Calculate moisture flux
+qu = q.values * u_smooth
+qv = q.values * v_smooth
+
+# Calculate MFC (moisture flux convergence)
+# MFC = -(d(qu)/dx + d(qv)/dy)
+dqu_dx = np.gradient(qu, axis=1) / dlon
+dqv_dy = np.gradient(qv, axis=0) / dlat
+mfc = -(dqu_dx + dqv_dy)
+
+# Convert to more standard units (g/kg/s)
+mfc = mfc * 1000  # kg/kg/s to g/kg/s
+
+# Apply smoothing to MFC field
+mfc_smooth = gaussian_filter(mfc, sigma=1.0)
+
+# === Calculate Total Deformation for shear line detection ===
+du_dx = np.gradient(u_smooth, axis=1) / dlon
+du_dy = np.gradient(u_smooth, axis=0) / dlat
+dv_dx = np.gradient(v_smooth, axis=1) / dlon
+dv_dy = np.gradient(v_smooth, axis=0) / dlat
+
+# Stretching and shearing deformation
+stretching = du_dx - dv_dy
+shearing = du_dy + dv_dx
+total_def = np.sqrt(stretching**2 + shearing**2)
+
+# === Plot ===
+fig, ax = plt.subplots(
+    figsize=(14, 10),
+    subplot_kw={"projection": ccrs.PlateCarree(central_longitude=180)}
+)
+
+# Set extent to match your reference (extending to 110°W = 250°E)
+ax.set_extent([100, 250, -10, 50], ccrs.PlateCarree())
+
+# Add map features
+ax.coastlines(linewidth=1.5)
+ax.add_feature(cfeature.BORDERS, linewidth=0.5)
+ax.add_feature(cfeature.LAND, facecolor="lightgray", edgecolor='black')
+ax.add_feature(cfeature.OCEAN, facecolor="white")
+
+# Temperature background (like SST in reference)
+cf = ax.contourf(
+    lons, lats, t,
+    levels=np.linspace(10, 30, 21),
+    cmap="coolwarm",
+    extend="both",
+    alpha=0.6,
+    transform=ccrs.PlateCarree()
+)
+
+# Streamlines
+skip = 8
+ax.streamplot(
+    lons[::skip], lats[::skip],
+    u_smooth[::skip, ::skip], v_smooth[::skip, ::skip],
+    density=1.5,
+    color="black",
+    linewidth=0.8,
+    arrowsize=1.2,
+    transform=ccrs.PlateCarree()
+)
+
+# MFC contours with proper thresholds
+# Use threshold based on standard deviation
+mfc_std = np.nanstd(mfc_smooth)
+mfc_threshold = 2.0 * mfc_std  # 2 standard deviations
+
+# Positive MFC (convergence) - red contours
+mfc_pos_levels = [mfc_threshold, 2*mfc_threshold, 3*mfc_threshold]
+cs_pos = ax.contour(
+    lons, lats, mfc_smooth,
+    levels=mfc_pos_levels,
+    colors='red',
+    linewidths=[1.5, 2.0, 2.5],
+    transform=ccrs.PlateCarree()
+)
+
+# Negative MFC (divergence) - blue contours
+mfc_neg_levels = [-3*mfc_threshold, -2*mfc_threshold, -mfc_threshold]
+cs_neg = ax.contour(
+    lons, lats, mfc_smooth,
+    levels=mfc_neg_levels,
+    colors='blue',
+    linewidths=[2.5, 2.0, 1.5],
+    linestyles='dashed',
+    transform=ccrs.PlateCarree()
+)
+
+# Total deformation contours (for shear line identification)
+tdef_threshold = 2.0e-5
+cs_tdef = ax.contour(
+    lons, lats, total_def,
+    levels=[tdef_threshold],
+    colors='green',
+    linewidths=[1.0, 1.5, 2.0],
+    linestyles='dotted',
+    transform=ccrs.PlateCarree()
+)
+
+# Add wind speed shading in specific regions
+ws = np.sqrt(u_smooth**2 + v_smooth**2)
+ws_contour = ax.contourf(
+    lons, lats, ws,
+    levels=[10, 15, 20, 25, 30],
+    colors=['none', 'yellow', 'orange', 'red'],
+    alpha=0.3,
+    transform=ccrs.PlateCarree()
+)
+
+# Niño 3.4 box
+nino_box = patches.Rectangle(
+    (190, -5), 50, 10,
+    linewidth=2,
+    edgecolor="red",
+    facecolor="none",
+    transform=ccrs.PlateCarree(),
+    zorder=10
+)
+ax.add_patch(nino_box)
+
+# Add text label for Niño 3.4
+ax.text(215, -7, 'Niño 3.4', 
+        transform=ccrs.PlateCarree(), 
+        fontsize=12, 
+        ha='center',
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+# Colorbar for temperature
+cbar = plt.colorbar(cf, ax=ax, orientation="horizontal", pad=0.05, shrink=0.8)
+cbar.set_label("925 hPa Temperature (°C)", fontsize=12)
+
+# Add gridlines
+gl = ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5, linestyle='--')
+gl.xlabels_top = False
+gl.ylabels_right = False
+
+# Title
+ax.set_title(f"ERA5 925 hPa Wind, Temperature & MFC — {time_sel}", fontsize=16)
+
+# Legend
+from matplotlib.lines import Line2D
+legend_elements = [
+    Line2D([0], [0], color='red', lw=2, label=f'MFC > 1.5 × 10⁻⁸ kg m⁻² s⁻¹'),
+    Line2D([0], [0], color='blue', lw=2, linestyle='--', label=f'MFC < -1.5 × 10⁻⁸ kg m⁻² s⁻¹'),
+    Line2D([0], [0], color='green', lw=1.5, linestyle=':', label='Total Deformation'),
+    patches.Patch(facecolor='yellow', alpha=0.3, label='Wind Speed > 10 m/s')
+]
+ax.legend(handles=legend_elements, loc='upper left', fontsize=10)
+
+# Add text with threshold info
+threshold_text = f"MFC Threshold: ±{mfc_threshold:.2e} g/kg/s (2σ)\nDeformation Threshold: {tdef_threshold:.1e} s⁻¹"
+ax.text(0.02, 0.02, threshold_text, 
+        transform=ax.transAxes, 
+        fontsize=10,
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="white", alpha=0.8),
+        verticalalignment='bottom')
+
+plt.tight_layout()
+plt.savefig('mfc_925hpa_analysis.png', dpi=150, bbox_inches='tight')
+plt.show()
+
+# Print statistics for threshold selection
+print(f"MFC Statistics at 925 hPa:")
+print(f"  Mean: {np.nanmean(mfc_smooth):.2e} g/kg/s")
+print(f"  Std Dev: {mfc_std:.2e} g/kg/s")
+print(f"  Min: {np.nanmin(mfc_smooth):.2e} g/kg/s")
+print(f"  Max: {np.nanmax(mfc_smooth):.2e} g/kg/s")
+print(f"  Threshold (2σ): ±{mfc_threshold:.2e} g/kg/s")
