@@ -1,0 +1,240 @@
+import xarray as xr
+import numpy as np
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import matplotlib.patches as patches
+from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation
+
+# === Load data ===
+ds = xr.open_dataset("data/sl2/era5_pl_202401.nc")
+time_sel = "2024-01-19T00"
+
+# Select all pressure levels
+ds_time = ds.sel(valid_time=time_sel)
+
+# Get coordinates
+lats = ds_time.latitude.values
+lons = ds_time.longitude.values
+levels = ds_time.pressure_level.values
+
+# Grid spacing in meters
+dlat = 111000 * np.abs(np.mean(np.diff(lats)))
+dlon_2d = 111000 * np.abs(np.mean(np.diff(lons))) * np.cos(np.radians(lats))[:, np.newaxis]
+
+# === Calculate VIMFC (Vertically Integrated MFC) ===
+vimfc = np.zeros((len(lats), len(lons)))
+
+# Integration from 1000 to 850 hPa
+# Check which levels are available
+available_levels = []
+for level in [1000, 925, 850]:
+    if level in levels:
+        available_levels.append(level)
+
+print(f"Available levels for integration: {available_levels}")
+
+# Calculate layer by layer
+for i in range(len(available_levels)-1):
+    p1 = available_levels[i]
+    p2 = available_levels[i+1]
+    dp = (p1 - p2) * 100  # Convert hPa to Pa
+    
+    # Get data at levels
+    idx1 = np.where(levels == p1)[0][0]
+    idx2 = np.where(levels == p2)[0][0]
+    
+    # Extract and smooth wind fields
+    u1 = gaussian_filter(ds_time.u.isel(pressure_level=idx1).values, sigma=1.5)
+    v1 = gaussian_filter(ds_time.v.isel(pressure_level=idx1).values, sigma=1.5)
+    q1 = ds_time.q.isel(pressure_level=idx1).values
+    
+    u2 = gaussian_filter(ds_time.u.isel(pressure_level=idx2).values, sigma=1.5)
+    v2 = gaussian_filter(ds_time.v.isel(pressure_level=idx2).values, sigma=1.5)
+    q2 = ds_time.q.isel(pressure_level=idx2).values
+    
+    # Moisture flux at each level
+    qu1 = q1 * u1
+    qv1 = q1 * v1
+    qu2 = q2 * u2
+    qv2 = q2 * v2
+    
+    # MFC at each level
+    mfc1 = -(np.gradient(qu1, axis=1)/dlon_2d + np.gradient(qv1, axis=0)/dlat)
+    mfc2 = -(np.gradient(qu2, axis=1)/dlon_2d + np.gradient(qv2, axis=0)/dlat)
+    
+    # Trapezoidal integration
+    vimfc += 0.5 * (mfc1 + mfc2) * dp / 9.81
+
+# Convert to kg/m²/s
+vimfc = vimfc  # Already in correct units
+# Apply smoothing
+vimfc_smooth = gaussian_filter(vimfc, sigma=1.5)
+
+# === Calculate shear line indicators at 850 hPa ===
+idx_850 = np.where(levels == 850)[0][0]
+u_850 = gaussian_filter(ds_time.u.isel(pressure_level=idx_850).values, sigma=1.5)
+v_850 = gaussian_filter(ds_time.v.isel(pressure_level=idx_850).values, sigma=1.5)
+t_850 = ds_time.t.isel(pressure_level=idx_850).values - 273.15
+
+# Total deformation
+du_dx = np.gradient(u_850, axis=1) / dlon_2d
+du_dy = np.gradient(u_850, axis=0) / dlat
+dv_dx = np.gradient(v_850, axis=1) / dlon_2d
+dv_dy = np.gradient(v_850, axis=0) / dlat
+
+stretching = du_dx - dv_dy
+shearing = du_dy + dv_dx
+total_def = np.sqrt(stretching**2 + shearing**2)
+
+# Convergence
+convergence = -(du_dx + dv_dy)
+
+# === Identify shear line regions ===
+# Use combination of criteria
+vimfc_threshold = np.nanstd(vimfc_smooth) * 2  # 2 standard deviations
+tdef_threshold = 2.0e-5
+conv_threshold = 8.0e-6
+
+# Create mask for significant features
+shear_mask = (
+    (np.abs(vimfc_smooth) > vimfc_threshold) & 
+    (total_def > tdef_threshold) & 
+    (convergence > conv_threshold)
+)
+
+# Clean up the mask
+struct = np.ones((3,3))
+shear_mask_clean = binary_erosion(binary_dilation(shear_mask, struct), struct)
+
+# === Plot ===
+fig, ax = plt.subplots(
+    figsize=(14, 10),
+    subplot_kw={"projection": ccrs.PlateCarree(central_longitude=180)}
+)
+
+# Set extent
+ax.set_extent([100, 250, -10, 60], ccrs.PlateCarree())
+
+# Map features
+ax.coastlines(linewidth=1.5)
+ax.add_feature(cfeature.BORDERS, linewidth=0.5)
+ax.add_feature(cfeature.LAND, facecolor="lightgray", edgecolor='black')
+ax.add_feature(cfeature.OCEAN, facecolor="white")
+
+# Temperature background at 850 hPa
+cf = ax.contourf(
+    lons, lats, t_850,
+    levels=np.linspace(10, 30, 21),
+    cmap="coolwarm",
+    extend="both",
+    alpha=0.6,
+    transform=ccrs.PlateCarree()
+)
+
+# VIMFC contours
+vimfc_levels_pos = [vimfc_threshold, 1.5*vimfc_threshold, 2*vimfc_threshold]
+vimfc_levels_neg = [-2*vimfc_threshold, -1.5*vimfc_threshold, -vimfc_threshold]
+
+# Positive VIMFC (red)
+cs_pos = ax.contour(
+    lons, lats, vimfc_smooth,
+    levels=vimfc_levels_pos,
+    colors='darkred',
+    linewidths=[2.0, 2.5, 3.0],
+    transform=ccrs.PlateCarree()
+)
+
+# Negative VIMFC (blue)
+cs_neg = ax.contour(
+    lons, lats, vimfc_smooth,
+    levels=vimfc_levels_neg,
+    colors='darkblue',
+    linewidths=[3.0, 2.5, 2.0],
+    linestyles='dashed',
+    transform=ccrs.PlateCarree()
+)
+
+# Streamlines at 850 hPa
+skip = 8
+ax.streamplot(
+    lons[::skip], lats[::skip],
+    u_850[::skip, ::skip], v_850[::skip, ::skip],
+    density=1.5,
+    color="black",
+    linewidth=0.8,
+    arrowsize=1.2,
+    transform=ccrs.PlateCarree()
+)
+
+# Wind speed shading
+ws = np.sqrt(u_850**2 + v_850**2)
+ws_contour = ax.contourf(
+    lons, lats, ws,
+    levels=[15, 20, 25, 30],
+    colors=['none', 'yellow', 'orange', 'darkorange'],
+    alpha=0.4,
+    transform=ccrs.PlateCarree()
+)
+
+# Niño 3.4 box
+nino_box = patches.Rectangle(
+    (190, -5), 50, 10,
+    linewidth=2,
+    edgecolor="red",
+    facecolor="none",
+    transform=ccrs.PlateCarree(),
+    zorder=10
+)
+ax.add_patch(nino_box)
+ax.text(215, -7, 'Niño 3.4', 
+        transform=ccrs.PlateCarree(), 
+        fontsize=12, 
+        ha='center',
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+# Colorbar
+cbar = plt.colorbar(cf, ax=ax, orientation="horizontal", pad=0.05, shrink=0.8)
+cbar.set_label("850 hPa Temperature (°C)", fontsize=12)
+
+# Gridlines
+gl = ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5, linestyle='--')
+gl.xlabels_top = False
+gl.ylabels_right = False
+
+# Title
+ax.set_title(f"ERA5 Vertically Integrated MFC (1000-850 hPa) — {time_sel}", fontsize=16)
+
+# Legend
+from matplotlib.lines import Line2D
+legend_elements = [
+    Line2D([0], [0], color='darkred', lw=2.5, label=f'VIMFC > 1.5 kg/m²/s'),
+    Line2D([0], [0], color='darkblue', lw=2.5, linestyle='--', label=f'VIMFC < -1.5 kg/m²/s'),
+    patches.Patch(facecolor='yellow', alpha=0.4, label='Wind Speed > 15 m/s')
+]
+ax.legend(handles=legend_elements, loc='upper left', fontsize=10)
+
+# Add statistics text
+stats_text = f"VIMFC Statistics (1000-850 hPa):\n"
+stats_text += f"Mean: {np.nanmean(vimfc_smooth):.2e} kg/m²/s\n"
+stats_text += f"Std: {np.nanstd(vimfc_smooth):.2e} kg/m²/s\n"
+stats_text += f"Threshold: ±{vimfc_threshold:.2e} kg/m²/s (2σ)"
+
+ax.text(0.02, 0.02, stats_text, 
+        transform=ax.transAxes, 
+        fontsize=10,
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="white", alpha=0.8),
+        verticalalignment='bottom')
+
+plt.tight_layout()
+plt.savefig('vimfc_1000_850hpa_analysis.png', dpi=150, bbox_inches='tight')
+plt.show()
+
+# Print detailed statistics
+print(f"\nVIMFC Statistics (1000-850 hPa):")
+print(f"  Mean: {np.nanmean(vimfc_smooth):.2e} kg/m²/s")
+print(f"  Std Dev: {np.nanstd(vimfc_smooth):.2e} kg/m²/s")
+print(f"  Min: {np.nanmin(vimfc_smooth):.2e} kg/m²/s")
+print(f"  Max: {np.nanmax(vimfc_smooth):.2e} kg/m²/s")
+print(f"  Threshold (2σ): ±{vimfc_threshold:.2e} kg/m²/s")
+print(f"\nIntegrated over layers: {available_levels}")
